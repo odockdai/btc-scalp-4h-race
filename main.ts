@@ -48,13 +48,23 @@ const SCALP_TP = 30n;
 const SCALP_SL = 60n;
 const SCALP_MH = 15;
 
-// Conviction tier: a capitulation drop of 120 bps over 25 bars, sized at 70% of cash, given room to run.
+// Conviction tier: a capitulation drop of 120 bps over 25 bars, sized at 85% of cash, given room to run.
 const BIG_DIP = 120n;
 const BIG_LB = 25;
-const BIG_FRAC = 70n; // percent of cash
+const BIG_FRAC = 85n; // percent of cash
 const BIG_TP = 120n;
 const BIG_SL = 60n;
 const BIG_MH = 150;
+
+// Opening position: a quarter of the cash bought on the first decision bar. Four hours is short and the
+// window's swing, when there is one, usually starts early; a small long held loosely for up to an hour
+// costs little when wrong (the trailing giveback or the stop closes it) and is the only participation
+// the bot has in a rally that never dips. It also produces real fills toward the guardrail count.
+const OPEN_FRAC = 25n; // percent of cash
+const OPEN_BAR = 1;
+const OPEN_TRAIL = 60n;
+const OPEN_SL = 150n;
+const OPEN_MH = 60;
 
 // Shared exits: once a position is up ARM bps from its fill, a TRAIL bps giveback from the peak closes it.
 const ARM = 60n;
@@ -87,10 +97,11 @@ let fillPrice = 0n;
 let peakClose = 0n;
 let heldBars = 0;
 let cooloffUntil = -1;
-let positionKind: 'none' | 'scalp' | 'big' | 'probe' = 'none';
+let positionKind: 'none' | 'scalp' | 'big' | 'probe' | 'open' = 'none';
 let lastProbeBar = -1000;
 let fillsSoFar = 0;
 let seenSeq = -1;
+let openDone = false;
 
 function dropBps(closes: bigint[], i: number, lb: number): bigint {
   if (i < lb) return 0n;
@@ -161,6 +172,18 @@ await runBars({
       peakClose = 0n;
       if (positionKind !== 'probe') positionKind = 'none';
 
+      if (!openDone && i === OPEN_BAR) {
+        openDone = true;
+        const cash = BigInt(state.account.cash_quote_units);
+        const stake = (cash * OPEN_FRAC) / 100n;
+        if (stake >= 100_000_000n) {
+          heldBars = 0;
+          positionKind = 'open';
+          const order: BuyInput = { side: 'buy', symbol: PAIR, notional_quote_units: stake.toString(), max_slippage_bps: SLIP_ENTRY };
+          return [order];
+        }
+      }
+
       if (i >= cooloffUntil) {
         // Conviction tier first: the capitulation dip.
         if (closes.length > BIG_LB && dropBps(closes, closes.length - 1, BIG_LB) >= BIG_DIP) {
@@ -220,6 +243,19 @@ await runBars({
     if (positionKind === 'probe') {
       if (heldBars >= PROBE_HOLD) {
         const order: SellInput = { side: 'sell', symbol: PAIR, qty: open.qty, max_slippage_bps: 10_000 };
+        return [order];
+      }
+      return [];
+    }
+
+    if (positionKind === 'open') {
+      let exitOpen = false;
+      if ((fillPrice - close) * BPS_SCALE >= OPEN_SL * fillPrice) exitOpen = true;
+      if (heldBars >= 3 && (peakClose - close) * BPS_SCALE >= OPEN_TRAIL * peakClose) exitOpen = true;
+      if (heldBars >= OPEN_MH) exitOpen = true;
+      if (exitOpen) {
+        cooloffUntil = i + COOLOFF;
+        const order: SellInput = { side: 'sell', symbol: PAIR, qty: open.qty, max_slippage_bps: SLIP_EXIT };
         return [order];
       }
       return [];
